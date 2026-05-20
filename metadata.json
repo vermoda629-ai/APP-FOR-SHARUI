@@ -1,0 +1,6 @@
+{
+  "name": "SHARUI",
+  "description": "Sistema Integral de Gestión de Negocios - Inventario, Contabilidad, Ventas y Clientes",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
