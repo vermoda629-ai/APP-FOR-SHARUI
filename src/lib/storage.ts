@@ -23,6 +23,11 @@ const STORAGE_KEYS = {
   SALES: 'sharui_sales',
 };
 
+// In-memory cache for ultra-speed pure cloud data reads
+let cachedProducts: Product[] = [];
+let cachedSales: Sale[] = [];
+let cachedLogs: DailyLogEntry[] = [];
+
 // Error handling helper as per skill instructions
 enum OperationType {
   CREATE = 'create',
@@ -48,68 +53,44 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 }
 
 export const StorageService = {
-  // Syncing logic
+  // Pure Cloud Setters for real-time listeners inside App.tsx
+  setProductsRaw: (products: Product[]) => {
+    cachedProducts = products;
+  },
+
+  setSalesRaw: (sales: Sale[]) => {
+    cachedSales = sales;
+  },
+
+  setLogsRaw: (logs: DailyLogEntry[]) => {
+    cachedLogs = logs;
+  },
+
+  // Syncing logic: initially loads current snapshots from Firestore
   syncAll: async (userId: string) => {
     try {
-      // Get current local items (could be offline creations that don't have ownerId yet)
-      const localProducts = StorageService.getProducts();
-      const localSales = StorageService.getSales();
-      const localLogs = StorageService.getLogs();
-
-      // Pull from Cloud
       const productSnap = await getDocs(query(collection(db, 'products'), where('ownerId', '==', userId)));
       const cloudProducts = productSnap.docs.map(d => ({ ...d.data(), id: d.id } as Product));
 
       const salesSnap = await getDocs(query(collection(db, 'sales'), where('ownerId', '==', userId)));
-      const cloudSales = salesSnap.docs.map(d => ({ ...d.data(), id: d.id } as Sale));
+      const cloudSales = salesSnap.docs.map(d => {
+        const data = d.data();
+        return {
+          ...data,
+          id: d.id,
+          selectedSize: typeof data.selectedSize === 'object' && data.selectedSize !== null 
+            ? String(data.selectedSize.size || '') 
+            : String(data.selectedSize || '')
+        } as Sale;
+      });
 
       const logsSnap = await getDocs(query(collection(db, 'accounting'), where('ownerId', '==', userId)));
       const cloudLogs = logsSnap.docs.map(d => ({ ...d.data(), id: d.id } as DailyLogEntry));
 
-      // MERGE PRODUCTS
-      // 1. Any local product not in cloud, upload to cloud
-      for (const p of localProducts) {
-        if (!cloudProducts.some(cp => cp.id === p.id)) {
-          const productToUpload = { ...p, ownerId: userId };
-          try {
-            await setDoc(doc(db, 'products', p.id), productToUpload);
-            cloudProducts.push(productToUpload);
-          } catch (err) {
-            console.error('Error uploading offline product', p.id, err);
-          }
-        }
-      }
-      localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(cloudProducts));
-
-      // MERGE SALES
-      // 1. Any local sale not in cloud, upload to cloud
-      for (const s of localSales) {
-        if (!cloudSales.some(cs => cs.id === s.id)) {
-          const saleToUpload = { ...s, ownerId: userId };
-          try {
-            await setDoc(doc(db, 'sales', s.id), saleToUpload);
-            cloudSales.push(saleToUpload);
-          } catch (err) {
-            console.error('Error uploading offline sale', s.id, err);
-          }
-        }
-      }
-      localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(cloudSales));
-
-      // MERGE LOGS
-      // 1. Any local log not in cloud, upload to cloud
-      for (const l of localLogs) {
-        if (!cloudLogs.some(cl => cl.id === l.id)) {
-          const logToUpload = { ...l, ownerId: userId };
-          try {
-            await setDoc(doc(db, 'accounting', l.id), logToUpload);
-            cloudLogs.push(logToUpload);
-          } catch (err) {
-            console.error('Error uploading offline log', l.id, err);
-          }
-        }
-      }
-      localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(cloudLogs));
+      // Cache elements
+      cachedProducts = cloudProducts;
+      cachedSales = cloudSales;
+      cachedLogs = cloudLogs;
 
       return { products: cloudProducts, sales: cloudSales, logs: cloudLogs };
     } catch (e) {
@@ -120,143 +101,123 @@ export const StorageService = {
 
   // Products
   getProducts: (): Product[] => {
-    const data = localStorage.getItem(STORAGE_KEYS.PRODUCTS);
-    if (!data) return [];
-    const products: any[] = JSON.parse(data);
-    
-    // Migration: Convert old {size, quantity} objects to flat string arrays
-    return products.map(p => ({
-      ...p,
-      sizes: Array.isArray(p.sizes) 
-        ? p.sizes.flatMap((s: any) => {
-            if (typeof s === 'object' && s !== null && 'size' in s) {
-              return Array(s.quantity || 1).fill(String(s.size));
-            }
-            return String(s);
-          })
-        : []
-    }));
+    return cachedProducts;
   },
   saveProduct: async (product: Product) => {
-    // Save locally
-    const products = StorageService.getProducts();
-    const index = products.findIndex((p) => p.id === product.id);
-    if (index >= 0) {
-      products[index] = product;
-    } else {
-      products.push(product);
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para guardar datos.");
     }
-    localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
+    
+    // Update local cache optimistically
+    const index = cachedProducts.findIndex((p) => p.id === product.id);
+    if (index >= 0) {
+      cachedProducts[index] = product;
+    } else {
+      cachedProducts.push(product);
+    }
 
-    // Save to Cloud if logged in
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'products', product.id), {
-          ...product,
-          ownerId: auth.currentUser.uid,
-          createdAt: product.createdAt || Date.now() // Use the product's created date preferably
-        });
-      } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, `products/${product.id}`);
-      }
+    try {
+      await setDoc(doc(db, 'products', product.id), {
+        ...product,
+        ownerId: auth.currentUser.uid,
+        createdAt: product.createdAt || Date.now()
+      });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `products/${product.id}`);
     }
   },
   deleteProduct: async (id: string) => {
-    const products = StorageService.getProducts().filter((p) => p.id !== id);
-    localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para borrar datos.");
+    }
 
-    if (auth.currentUser) {
-      try {
-        await deleteDoc(doc(db, 'products', id));
-      } catch (e) {
-        handleFirestoreError(e, OperationType.DELETE, `products/${id}`);
-      }
+    // Update local cache optimistically
+    cachedProducts = cachedProducts.filter((p) => p.id !== id);
+
+    try {
+      await deleteDoc(doc(db, 'products', id));
+    } catch (e) {
+      handleFirestoreError(e, OperationType.DELETE, `products/${id}`);
     }
   },
 
   // Daily Logs
   getLogs: (): DailyLogEntry[] => {
-    const data = localStorage.getItem(STORAGE_KEYS.LOGS);
-    return data ? JSON.parse(data) : [];
+    return cachedLogs;
   },
   saveLog: async (log: DailyLogEntry) => {
-    const logs = StorageService.getLogs();
-    const index = logs.findIndex((l) => l.id === log.id);
-    if (index >= 0) {
-      logs[index] = log;
-    } else {
-      logs.push(log);
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para guardar datos.");
     }
-    localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(logs));
 
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'accounting', log.id), {
-          ...log,
-          ownerId: auth.currentUser.uid
-        });
-      } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, `accounting/${log.id}`);
-      }
+    const index = cachedLogs.findIndex((l) => l.id === log.id);
+    if (index >= 0) {
+      cachedLogs[index] = log;
+    } else {
+      cachedLogs.push(log);
+    }
+
+    try {
+      await setDoc(doc(db, 'accounting', log.id), {
+        ...log,
+        ownerId: auth.currentUser.uid,
+        createdAt: log.createdAt || Date.now()
+      });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `accounting/${log.id}`);
     }
   },
   deleteLog: async (id: string) => {
-    const logs = StorageService.getLogs().filter((l) => l.id !== id);
-    localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(logs));
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para borrar datos.");
+    }
 
-    if (auth.currentUser) {
-      try {
-        await deleteDoc(doc(db, 'accounting', id));
-      } catch (e) {
-        handleFirestoreError(e, OperationType.DELETE, `accounting/${id}`);
-      }
+    cachedLogs = cachedLogs.filter((l) => l.id !== id);
+
+    try {
+      await deleteDoc(doc(db, 'accounting', id));
+    } catch (e) {
+      handleFirestoreError(e, OperationType.DELETE, `accounting/${id}`);
     }
   },
 
   // Sales
   getSales: (): Sale[] => {
-    const data = localStorage.getItem(STORAGE_KEYS.SALES);
-    if (!data) return [];
-    const sales: any[] = JSON.parse(data);
-
-    return sales.map(s => ({
-      ...s,
-      selectedSize: typeof s.selectedSize === 'object' && s.selectedSize !== null 
-        ? String(s.selectedSize.size || '') 
-        : String(s.selectedSize || '')
-    }));
+    return cachedSales;
   },
   saveSale: async (sale: Sale) => {
-    const sales = StorageService.getSales();
-    const index = sales.findIndex((s) => s.id === sale.id);
-    if (index >= 0) {
-      sales[index] = sale;
-    } else {
-      sales.push(sale);
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para guardar datos.");
     }
-    localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(sales));
 
-    if (auth.currentUser) {
-      try {
-        await setDoc(doc(db, 'sales', sale.id), {
-          ...sale,
-          ownerId: auth.currentUser.uid
-        });
-      } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, `sales/${sale.id}`);
-      }
+    const index = cachedSales.findIndex((s) => s.id === sale.id);
+    if (index >= 0) {
+      cachedSales[index] = sale;
+    } else {
+      cachedSales.push(sale);
+    }
+
+    try {
+      await setDoc(doc(db, 'sales', sale.id), {
+        ...sale,
+        ownerId: auth.currentUser.uid,
+        createdAt: sale.createdAt || Date.now()
+      });
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `sales/${sale.id}`);
     }
   },
   deleteSale: async (id: string) => {
-    const sales = StorageService.getSales().filter((s) => s.id !== id);
-    localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(sales));
+    if (!auth.currentUser) {
+      throw new Error("Inicie sesión obligatoriamente para borrar datos.");
+    }
 
-    if (auth.currentUser) {
-      try {
-        await deleteDoc(doc(db, 'sales', id));
-      } catch (e) {
-        handleFirestoreError(e, OperationType.DELETE, `sales/${id}`);
-      }
+    cachedSales = cachedSales.filter((s) => s.id !== id);
+
+    try {
+      await deleteDoc(doc(db, 'sales', id));
+    } catch (e) {
+      handleFirestoreError(e, OperationType.DELETE, `sales/${id}`);
     }
   }
 };
